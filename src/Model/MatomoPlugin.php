@@ -50,6 +50,27 @@ final readonly class MatomoPlugin
         );
     }
 
+    /**
+     * @param MatomoPluginVersion[] $versions
+     */
+    public function withVersions(array $versions): MatomoPlugin
+    {
+        $known = array_map(static fn(MatomoPluginVersion $version): string => $version->name, $this->versions);
+        $new = array_filter($versions, static fn(MatomoPluginVersion $version): bool => !in_array($version->name, $known, true));
+
+        return new MatomoPlugin(
+            $this->owner,
+            $this->name,
+            $this->description,
+            $this->homepage,
+            $this->keywords,
+            $this->isDownloadable,
+            $this->isBundle,
+            $this->type,
+            [...$this->versions, ...array_values($new)],
+        );
+    }
+
     public function getMplHandle(): string
     {
         return 'mpl/' . strtolower($this->owner) . '-' . strtolower($this->name);

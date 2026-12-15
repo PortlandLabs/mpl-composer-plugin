@@ -18,7 +18,15 @@ final class Plugin implements PluginInterface
         $cache = $this->createCache($io, $config);
 
         // Add plugin repository
-        $pluginRepository = new MatomoPluginRepository($config, $cache, $io, new ArrayLoader(), $composer->getLoop()->getHttpDownloader());
+        $matomo = $composer->getPackage()->getRequires()['mpl/matomo'] ?? null;
+        $pluginRepository = new MatomoPluginRepository(
+            $config,
+            $cache,
+            $io,
+            new ArrayLoader(),
+            $composer->getLoop()->getHttpDownloader(),
+            $matomo?->getConstraint(),
+        );
         $composer->getRepositoryManager()->addRepository($pluginRepository);
 
         $matomoInstaller = new MatomoInstaller($cache, $io, $composer);

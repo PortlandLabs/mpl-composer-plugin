@@ -10,6 +10,10 @@ use Composer\IO\IOInterface;
 use Composer\Package\Loader\ArrayLoader;
 use Composer\Package\Package;
 use Composer\Repository\ArrayRepository;
+use Composer\Semver\Constraint\Constraint;
+use Composer\Semver\Constraint\ConstraintInterface;
+use Composer\Semver\Constraint\MultiConstraint;
+use Composer\Semver\Intervals;
 use Composer\Util\HttpDownloader;
 use PortlandLabs\MatomoMarketplacePlugin\Model\MatomoPlugin;
 
@@ -34,6 +38,7 @@ final class MatomoPluginRepository extends ArrayRepository
         protected IOInterface $io,
         protected ArrayLoader $loader,
         protected HttpDownloader $downloader,
+        protected ?ConstraintInterface $matomoConstraint = null,
     ) {
         parent::__construct([]);
     }
@@ -42,8 +47,7 @@ final class MatomoPluginRepository extends ArrayRepository
     protected function initialize(): void
     {
         $this->packages = [];
-        $json = $this->fetchJson($this->apiUrl('/plugins', []), Util::authOptions($this->config))['plugins'] ?? [];
-        $packages = array_map(MatomoPlugin::fromJsonData(...), $json);
+        $packages = $this->mergeVersions(array_map(MatomoPlugin::fromJsonData(...), $this->fetchPlugins()));
 
         /** @var MatomoPlugin $package */
         foreach ($packages as $package) {
@@ -122,25 +126,119 @@ final class MatomoPluginRepository extends ArrayRepository
     }
 
     /**
-     * @param array<string, mixed> $options
-     * @return array<array-key, mixed>
+     * The marketplace lists only the newest build of each plugin for the Matomo version it is
+     * asked about, so query once per Matomo major the root package allows.
+     *
+     * @return list<array<string, mixed>>
      */
-    protected function fetchJson(string $uri, array $options = [], int $ttl = 600): array
+    protected function fetchPlugins(): array
     {
-        $cacheKey = 'mpl/' . hash('sha256', $uri) . '.json';
-        $cacheAge = $this->cache->getAge($cacheKey);
-        if ($cacheAge !== false && $cacheAge < $ttl) {
-            return json_decode((string) $this->cache->read($cacheKey), true, flags: JSON_THROW_ON_ERROR);
+        $queries = array_map(
+            static fn(int $major): array => ['piwik' => "{$major}.99.0"],
+            $this->matomoMajors(),
+        );
+
+        $plugins = [];
+        foreach ($this->fetchJson(array_map(fn(array $query): string => $this->apiUrl('/plugins', $query), $queries ?: [[]])) as $json) {
+            array_push($plugins, ...($json['plugins'] ?? []));
         }
 
-        $this->io->write('<info>Loading matomo plugins, this usually takes about 10 seconds...</info>');
-        $result = $this->downloader->get($uri, $options)->getBody();
-        if ($result === null) {
-            throw new \RuntimeException('Failed to fetch json.');
+        return $plugins;
+    }
+
+    /**
+     * @return list<int>
+     */
+    protected function matomoMajors(): array
+    {
+        if ($this->matomoConstraint === null) {
+            return [];
         }
 
-        $this->cache->write($cacheKey, $result);
-        return json_decode($result, true, flags: JSON_THROW_ON_ERROR);
+        $majors = [];
+        foreach (Intervals::get($this->matomoConstraint)['numeric'] as $interval) {
+            $low = (int) $interval->getStart()->getVersion();
+            $end = $interval->getEnd()->getVersion();
+            // An open upper bound also takes the next major
+            $high = $end === PHP_INT_MAX . '.0.0.0' ? $low + 1 : (int) $end;
+            for ($major = $low; $major <= $high; $major++) {
+                $range = new MultiConstraint([
+                    new Constraint('>=', "{$major}.0.0.0-dev"),
+                    new Constraint('<', ($major + 1) . '.0.0.0-dev'),
+                ]);
+                if ($this->matomoConstraint->matches($range)) {
+                    $majors[$major] = $major;
+                }
+            }
+        }
+
+        return array_values($majors);
+    }
+
+    /**
+     * @param MatomoPlugin[] $plugins
+     * @return MatomoPlugin[]
+     */
+    protected function mergeVersions(array $plugins): array
+    {
+        $merged = [];
+        foreach ($plugins as $plugin) {
+            $key = "{$plugin->owner}/{$plugin->name}";
+            $merged[$key] = isset($merged[$key]) ? $merged[$key]->withVersions($plugin->versions) : $plugin;
+        }
+
+        return array_values($merged);
+    }
+
+    /**
+     * Fetches the uris concurrently.
+     *
+     * @param list<string> $uris
+     * @return list<array<array-key, mixed>>
+     */
+    protected function fetchJson(array $uris, int $ttl = 600): array
+    {
+        $results = [];
+        $promises = [];
+        $error = null;
+        foreach ($uris as $i => $uri) {
+            $cacheKey = 'mpl/' . hash('sha256', $uri) . '.json';
+            $cacheAge = $this->cache->getAge($cacheKey);
+            if ($cacheAge !== false && $cacheAge < $ttl) {
+                $results[$i] = (string) $this->cache->read($cacheKey);
+                continue;
+            }
+
+            $promises[] = $this->downloader->add($uri, Util::authOptions($this->config))->then(
+                function ($response) use ($i, $cacheKey, &$results): void {
+                    $body = $response->getBody();
+                    if ($body === null) {
+                        throw new \RuntimeException('Failed to fetch json.');
+                    }
+
+                    $this->cache->write($cacheKey, $body);
+                    $results[$i] = $body;
+                },
+                function (\Throwable $e) use (&$error): void {
+                    $error ??= $e;
+                },
+            );
+        }
+
+        if ($promises !== []) {
+            $this->io->write('<info>Loading matomo plugins...</info>');
+            $this->downloader->wait();
+        }
+
+        if ($error !== null) {
+            throw $error;
+        }
+
+        ksort($results);
+        return array_map(
+            static fn(string $body): array => json_decode($body, true, flags: JSON_THROW_ON_ERROR),
+            array_values($results),
+        );
     }
 
     /**
